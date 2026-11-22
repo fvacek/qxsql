@@ -2,7 +2,7 @@ use shvclient::ClientCommandSender;
 use shvproto::to_rpcvalue;
 use async_trait::async_trait;
 
-use crate::{RecChng, RecOp, Record};
+use crate::{RecChng, RecId, RecOp, Record};
 
 #[async_trait]
 pub trait QxSqlApiRecChng: super::QxSqlApi {
@@ -13,17 +13,17 @@ pub trait QxSqlApiRecChng: super::QxSqlApi {
         "sql".to_string()
     }
 
-    async fn create_record_with_recchng(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<i64> {
+    async fn create_record_with_recchng(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId> {
         let insert_id = self.create_record(table, record).await?;
-        let recchng = RecChng {table: table.to_string(), id:insert_id, record:Some(record.clone()), op: RecOp::Insert, issuer };
+        let recchng = RecChng {table: table.to_string(), id: insert_id.clone(), record:Some(record.clone()), op: RecOp::Insert, issuer };
         if let Some(recchng) = self.filter_recchng(recchng) && let Some(client_cmd_tx) = self.client_command_sender().await {
             let rec = to_rpcvalue(&recchng)?;
             client_cmd_tx.send_message(shvrpc::RpcMessage::new_signal(&self.recchng_shv_path(), "recchng").with_param(rec))?;
         }
         Ok(insert_id)
     }
-    async fn update_record_with_recchng(&self, table: &str, id: i64, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
-        let updated = self.update_record(table, id, record).await?;
+    async fn update_record_with_recchng(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
+        let updated = self.update_record(table, id.clone(), record).await?;
         if updated {
             let recchng = RecChng {table: table.to_string(), id, record:Some(record.clone()), op: RecOp::Update, issuer };
             if let Some(recchng) = self.filter_recchng(recchng) && let Some(client_cmd_tx) = self.client_command_sender().await {
@@ -33,8 +33,8 @@ pub trait QxSqlApiRecChng: super::QxSqlApi {
         }
         Ok(updated)
     }
-    async fn delete_record_with_recchng(&self, table: &str, id: i64, issuer: Option<String>) -> anyhow::Result<bool> {
-        let deleted = self.delete_record(table, id).await?;
+    async fn delete_record_with_recchng(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
+        let deleted = self.delete_record(table, id.clone()).await?;
         if deleted {
             let recchng = RecChng {table: table.to_string(), id, record:None, op: RecOp::Delete, issuer };
             if let Some(recchng) = self.filter_recchng(recchng) && let Some(client_cmd_tx) = self.client_command_sender().await {

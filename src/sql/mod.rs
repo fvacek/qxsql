@@ -14,15 +14,15 @@ pub const EXEC_PARAMS: &str = "[s:query,{s|i|b|t|n}:params]";
 pub const EXEC_RESULT: &str = "{i:rows_affected,i|n:insert_id}";
 pub const TRANSACTION_PARAMS: &str = "[s:query,[[s|i|b|t|n]]:params]";
 pub const TRANSACTION_RESULT: &str = "n";
-pub const LIST_PARAMS: &str = "{s:table,[s]|n:fields,i|n:ids_above,i|n:limit}";
+pub const LIST_PARAMS: &str = "{s:table,[s]|n:fields,i|s|n:ids_above,i|n:limit}";
 pub const LIST_RESULT: &str = "[{s|i|b|t|n}]";
 pub const CREATE_PARAMS: &str = "{s:table,{s|i|b|t|n}:record}";
-pub const CREATE_RESULT: &str = "i";
-pub const READ_PARAMS: &str = "{s:table,i:id,{s}|n:fields}";
+pub const CREATE_RESULT: &str = "i|s";
+pub const READ_PARAMS: &str = "{s:table,i|s:id,{s}|n:fields}";
 pub const READ_RESULT: &str = "{s|i|b|t|n}|n";
-pub const UPDATE_PARAMS: &str = "{s:table,i:id,{s|i|b|t|n}:record}";
+pub const UPDATE_PARAMS: &str = "{s:table,i|s:id,{s|i|b|t|n}:record}";
 pub const UPDATE_RESULT: &str = "b";
-pub const DELETE_PARAMS: &str = "{s:table,i:id}";
+pub const DELETE_PARAMS: &str = "{s:table,i|s:id}";
 pub const DELETE_RESULT: &str = "b";
 
 #[async_trait]
@@ -34,19 +34,19 @@ pub trait QxSqlApi: Send + Sync {
         &self,
         table: &str,
         fields: Option<Vec<&str>>,
-        from_id: Option<i64>,
+        ids_above: Option<RecId>,
         limit: Option<i64>,
     ) -> anyhow::Result<Vec<Record>> {
         list_one_or_more_records(
             self,
             table,
             fields,
-            from_id,
+            ids_above.map(IdFilter::Above),
             limit,
         )
         .await
     }
-    async fn create_record(&self, table: &str, record: &Record) -> anyhow::Result<i64> {
+    async fn create_record(&self, table: &str, record: &Record) -> anyhow::Result<RecId> {
         let keys = record
             .keys()
             .map(|k| k.to_string())
@@ -62,61 +62,84 @@ pub trait QxSqlApi: Send + Sync {
         if result.rows.is_empty() || result.rows[0].is_empty() {
             Err(anyhow!("Insert should return an ID"))
         } else {
-            let DbValue::Int(id) = &result.rows[0][0] else {
-                return Err(anyhow!("Insert should return an integer ID"));
-            };
-            Ok(*id)
+            match &result.rows[0][0] {
+                DbValue::Int(id) => Ok(RecId::Int(*id)),
+                DbValue::String(id) => Ok(RecId::String(id.clone())),
+                other => Err(anyhow!("Insert should return an integer or string ID, got {other:?}")),
+            }
         }
     }
     async fn read_record(
         &self,
         table: &str,
-        id: i64,
+        id: RecId,
         fields: Option<Vec<&str>>,
     ) -> anyhow::Result<Option<Record>> {
         let records =
-            list_one_or_more_records(self, table, fields, Some(id), Some(1))
+            list_one_or_more_records(self, table, fields, Some(IdFilter::Equal(id)), Some(1))
                 .await?;
         Ok(records.into_iter().next())
     }
-    async fn update_record(&self, table: &str, id: i64, record: &Record) -> anyhow::Result<bool> {
+    async fn update_record(&self, table: &str, id: RecId, record: &Record) -> anyhow::Result<bool> {
+        let id: DbValue = id.into();
+        if let Some(record_id) = record.get("id") && *record_id != id {
+            return Err(anyhow!("Record ID cannot be updated"));
+        }
         let key_vals = record
             .keys()
+            .filter(|k| *k != "id")
             .map(|k| format!("{k} = :{k}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let query = format!("UPDATE {table} SET {key_vals} WHERE id = {id}");
-        self.exec(&query, Some(record))
+        if key_vals.is_empty() {
+            return Err(anyhow!("Nothing to update"));
+        }
+        let query = format!("UPDATE {table} SET {key_vals} WHERE id = :id");
+        let mut params = record.clone();
+        params.insert("id".to_string(), id);
+        self.exec(&query, Some(&params))
             .await
             .map(|exec_result| exec_result.rows_affected == 1)
     }
-    async fn delete_record(&self, table: &str, id: i64) -> anyhow::Result<bool> {
-        let query = format!("DELETE FROM {table} WHERE id = {id}");
-        self.exec(&query, None)
+    async fn delete_record(&self, table: &str, id: RecId) -> anyhow::Result<bool> {
+        let query = format!("DELETE FROM {table} WHERE id = :id");
+        let params = record_from_slice(&[("id", id.into())]);
+        self.exec(&query, Some(&params))
             .await
             .map(|exec_result| exec_result.rows_affected == 1)
     }
+}
+
+enum IdFilter {
+    /// `id = :id`
+    Equal(RecId),
+    /// `id > :id`
+    Above(RecId),
 }
 
 async fn list_one_or_more_records<T: QxSqlApi + ?Sized>(
     sql: &T,
     table: &str,
     fields: Option<Vec<&str>>,
-    id: Option<i64>,
+    id_filter: Option<IdFilter>,
     limit: Option<i64>,
 ) -> anyhow::Result<Vec<Record>> {
     let fields_str = fields.unwrap_or_else(|| vec!["*"]).join(", ");
     let mut qs = format!("SELECT {} FROM {}", fields_str, table);
-    if let Some(id) = id && let Some(limit) = limit && limit == 1 {
-        qs.push_str(&format!(" WHERE id = {}", id));
-    } else if let Some(id) = id {
-        qs.push_str(&format!(" WHERE id >= {}", id));
+    let mut params = Record::new();
+    if let Some(id_filter) = id_filter {
+        let (op, id) = match id_filter {
+            IdFilter::Equal(id) => ("=", id),
+            IdFilter::Above(id) => (">", id),
+        };
+        qs.push_str(&format!(" WHERE id {op} :id"));
+        params.insert("id".to_string(), id.into());
     }
-    qs.push_str(&format!(" ORDER BY id"));
+    qs.push_str(" ORDER BY id");
     if let Some(limit) = limit {
         qs.push_str(&format!(" LIMIT {}", limit));
     }
-    let result = sql.query(&qs, None).await?;
+    let result = sql.query(&qs, Some(&params)).await?;
     Ok((0..result.rows.len())
         .filter_map(|i| result.record(i))
         .collect())
@@ -418,7 +441,7 @@ impl TryFrom<&RpcValue> for QueryAndParamsList {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecUpdateParam {
     pub table: String,
-    pub id: i64,
+    pub id: RecId,
     pub record: Record,
     #[serde(default)]
     pub issuer: Option<String>,
@@ -452,7 +475,7 @@ pub struct RecListParam {
     #[serde(default)]
     pub fields: Option<Vec<String>>,
     #[serde(default)]
-    pub ids_above: Option<i64>,
+    pub ids_above: Option<RecId>,
     /// IDs greater than
     #[serde(default)]
     pub limit: Option<i64>,
@@ -468,7 +491,7 @@ impl TryFrom<&RpcValue> for RecListParam {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecReadParam {
     pub table: String,
-    pub id: i64,
+    pub id: RecId,
     #[serde(default)]
     pub fields: Option<Vec<String>>,
 }
@@ -483,7 +506,7 @@ impl TryFrom<&RpcValue> for RecReadParam {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecDeleteParam {
     pub table: String,
-    pub id: i64,
+    pub id: RecId,
     #[serde(default)]
     pub issuer: Option<String>,
 }
@@ -545,10 +568,70 @@ pub enum RecOp {
     Delete,
 }
 
+/// Record ID, either an integer or a string.
+///
+/// Serialized untagged, so it appears as a plain `i` or `s` RPC value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(untagged)]
+pub enum RecId {
+    Int(i64),
+    String(String),
+}
+impl RecId {
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            RecId::Int(id) => Some(*id),
+            RecId::String(_) => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            RecId::Int(_) => None,
+            RecId::String(id) => Some(id.as_str()),
+        }
+    }
+}
+impl std::fmt::Display for RecId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RecId::Int(id) => write!(f, "{id}"),
+            RecId::String(id) => write!(f, "{id}"),
+        }
+    }
+}
+impl From<i64> for RecId {
+    fn from(value: i64) -> Self {
+        RecId::Int(value)
+    }
+}
+impl From<i32> for RecId {
+    fn from(value: i32) -> Self {
+        RecId::Int(value as i64)
+    }
+}
+impl From<String> for RecId {
+    fn from(value: String) -> Self {
+        RecId::String(value)
+    }
+}
+impl From<&str> for RecId {
+    fn from(value: &str) -> Self {
+        RecId::String(value.to_string())
+    }
+}
+impl From<RecId> for DbValue {
+    fn from(value: RecId) -> Self {
+        match value {
+            RecId::Int(id) => DbValue::Int(id),
+            RecId::String(id) => DbValue::String(id),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct RecChng {
     pub table: String,
-    pub id: i64,
+    pub id: RecId,
     pub record: Option<Record>,
     pub op: RecOp,
     pub issuer: Option<String>,
