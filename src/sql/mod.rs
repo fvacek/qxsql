@@ -46,7 +46,10 @@ pub trait QxSqlApi: Send + Sync {
         )
         .await
     }
-    async fn create_record(&self, table: &str, record: &Record) -> anyhow::Result<RecId> {
+    /// The `issuer` of `create_record`, `update_record` and `delete_record` is for implementations forwarding
+    /// the call to a remote `sql` node, which emits `recchng` with it. The default ones execute SQL and ignore it,
+    /// see `QxSqlApiRecChng` for the variants emitting `recchng`.
+    async fn create_record(&self, table: &str, record: &Record, _issuer: Option<String>) -> anyhow::Result<RecId> {
         let keys = record
             .keys()
             .map(|k| k.to_string())
@@ -80,7 +83,7 @@ pub trait QxSqlApi: Send + Sync {
                 .await?;
         Ok(records.into_iter().next())
     }
-    async fn update_record(&self, table: &str, id: RecId, record: &Record) -> anyhow::Result<bool> {
+    async fn update_record(&self, table: &str, id: RecId, record: &Record, _issuer: Option<String>) -> anyhow::Result<bool> {
         let id: DbValue = id.into();
         if let Some(record_id) = record.get("id") && *record_id != id {
             return Err(anyhow!("Record ID cannot be updated"));
@@ -101,7 +104,7 @@ pub trait QxSqlApi: Send + Sync {
             .await
             .map(|exec_result| exec_result.rows_affected == 1)
     }
-    async fn delete_record(&self, table: &str, id: RecId) -> anyhow::Result<bool> {
+    async fn delete_record(&self, table: &str, id: RecId, _issuer: Option<String>) -> anyhow::Result<bool> {
         let query = format!("DELETE FROM {table} WHERE id = :id");
         let params = record_from_slice(&[("id", id.into())]);
         self.exec(&query, Some(&params))

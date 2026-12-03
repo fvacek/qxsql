@@ -347,7 +347,7 @@ mod tests {
             ("age", 40.into()),
             ("active", true.into()),
         ]);
-        let id = qxsql.create_record("users", &record).await.unwrap();
+        let id = qxsql.create_record("users", &record, None).await.unwrap();
 
         assert!(id.as_int().is_some_and(|id| id > 0));
 
@@ -406,7 +406,7 @@ mod tests {
             ("age", 31.into()),
         ]);
 
-        let updated = qxsql.update_record("users", 1.into(), &record).await.unwrap();
+        let updated = qxsql.update_record("users", 1.into(), &record, None).await.unwrap();
 
         assert!(updated);
 
@@ -421,7 +421,7 @@ mod tests {
         let qxsql = setup_test_sqlite_db().await.unwrap();
 
         let record = record_from_slice(&[("id", 42.into()), ("name", "Johnny".into())]);
-        assert!(qxsql.update_record("users", 1.into(), &record).await.is_err());
+        assert!(qxsql.update_record("users", 1.into(), &record, None).await.is_err());
 
         let result = qxsql.read_record("users", 1.into(), None).await.unwrap().unwrap();
         assert_eq!(result.get("id").unwrap(), &DbValue::Int(1));
@@ -433,7 +433,7 @@ mod tests {
         let qxsql = setup_test_sqlite_db().await.unwrap();
 
         let record = record_from_slice(&[("id", 1.into()), ("name", "Johnny".into())]);
-        assert!(qxsql.update_record("users", 1.into(), &record).await.unwrap());
+        assert!(qxsql.update_record("users", 1.into(), &record, None).await.unwrap());
 
         let result = qxsql.read_record("users", 1.into(), None).await.unwrap().unwrap();
         assert_eq!(result.get("name").unwrap(), &DbValue::String("Johnny".to_string()));
@@ -445,7 +445,7 @@ mod tests {
 
         let record = record_from_slice(&[("email", "notfound@test.com".into())]);
 
-        let updated = qxsql.update_record("users", 999.into(), &record).await.unwrap();
+        let updated = qxsql.update_record("users", 999.into(), &record, None).await.unwrap();
 
         assert!(!updated);
     }
@@ -454,7 +454,7 @@ mod tests {
     async fn test_delete_record() {
         let qxsql = setup_test_sqlite_db().await.unwrap();
 
-        let deleted = qxsql.delete_record("users", 1.into()).await.unwrap();
+        let deleted = qxsql.delete_record("users", 1.into(), None).await.unwrap();
 
         assert!(deleted);
 
@@ -467,7 +467,7 @@ mod tests {
     async fn test_delete_record_not_found() {
         let qxsql = setup_test_sqlite_db().await.unwrap();
 
-        let deleted = qxsql.delete_record("users", 999.into()).await.unwrap();
+        let deleted = qxsql.delete_record("users", 999.into(), None).await.unwrap();
 
         assert!(!deleted);
     }
@@ -551,13 +551,13 @@ mod tests {
 
         let record = record_from_slice(&[("name", "test".into())]);
 
-        let result = qxsql.create_record("nonexistent_table", &record).await;
+        let result = qxsql.create_record("nonexistent_table", &record, None).await;
         assert!(result.is_err());
 
-        let result = qxsql.update_record("nonexistent_table", 1.into(), &record).await;
+        let result = qxsql.update_record("nonexistent_table", 1.into(), &record, None).await;
         assert!(result.is_err());
 
-        let result = qxsql.delete_record("nonexistent_table", 1.into()).await;
+        let result = qxsql.delete_record("nonexistent_table", 1.into(), None).await;
         assert!(result.is_err());
     }
 
