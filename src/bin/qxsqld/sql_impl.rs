@@ -516,7 +516,16 @@ mod tests {
     }
 
     fn update_age(id: i64, age: i64) -> RecSqlCommand {
-        RecSqlCommand::Update { table: "users".into(), id: id.into(), record: record_from_slice(&[("age", age.into())]) }
+        RecSqlCommand::Update { table: "users".into(), id: id.into(), record: record_from_slice(&[("age", age.into())]), expected: None }
+    }
+
+    fn update_expected_age(id: i64, age: DbValue, expected: DbValue) -> RecSqlCommand {
+        RecSqlCommand::Update {
+            table: "users".into(),
+            id: id.into(),
+            record: record_from_slice(&[("age", age)]),
+            expected: Some(record_from_slice(&[("age", expected)])),
+        }
     }
 
     async fn ages(qxsql: &QxSql) -> Vec<(i64, i64)> {
@@ -552,7 +561,7 @@ mod tests {
         for failing in [
             update_age(999, 1),
             RecSqlCommand::Delete { table: "users".into(), id: 999.into() },
-            RecSqlCommand::Update { table: "users".into(), id: 2.into(), record: Record::new() },
+            RecSqlCommand::Update { table: "users".into(), id: 2.into(), record: Record::new(), expected: None },
             // violates NOT NULL of name
             RecSqlCommand::Create { table: "users".into(), record: record_from_slice(&[("age", 1.into())]) },
             RecSqlCommand::Delete { table: "nonexistent_table".into(), id: 1.into() },
@@ -562,6 +571,29 @@ mod tests {
             assert!(err.to_string().contains("Batch command 2"), "{err}");
             assert_eq!(ages(&qxsql).await, original, "{commands:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_batch_expected_values() {
+        let qxsql = setup_test_sqlite_db().await.unwrap();
+        let swap = [update_expected_age(1, 25.into(), 30.into()), update_expected_age(2, 30.into(), 25.into())];
+        qxsql.transaction_batch(&swap, None).await.unwrap();
+        let swapped = vec![(1, 25), (2, 30), (3, 35)];
+        assert_eq!(ages(&qxsql).await, swapped);
+
+        // the values are not the expected ones anymore
+        let err = qxsql.transaction_batch(&swap, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("changed in the meantime"), "{err:#}");
+        let second_changed = [update_expected_age(1, 30.into(), 25.into()), update_expected_age(2, 25.into(), 31.into())];
+        qxsql.transaction_batch(&second_changed, None).await.unwrap_err();
+        qxsql.transaction_batch(&[update_expected_age(1, 1.into(), DbValue::Null)], None).await.unwrap_err();
+        assert_eq!(ages(&qxsql).await, swapped);
+
+        // null can be expected too
+        qxsql.transaction_batch(&[update_expected_age(1, DbValue::Null, 25.into())], None).await.unwrap();
+        qxsql.transaction_batch(&[update_expected_age(1, 1.into(), 25.into())], None).await.unwrap_err();
+        qxsql.transaction_batch(&[update_expected_age(1, 1.into(), DbValue::Null)], None).await.unwrap();
+        assert_eq!(ages(&qxsql).await[0], (1, 1));
     }
 
     #[tokio::test]
