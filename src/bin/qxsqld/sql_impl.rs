@@ -3,11 +3,11 @@ use std::backtrace::Backtrace;
 use async_trait::async_trait;
 use log::{error};
 
-use qxsql::RecChng;
+use qxsql::{RecChng, RecSqlCommand, RecId};
 use shvclient::ClientCommandSender;
 use sqlx::{Pool, Postgres, Sqlite, sqlite::SqliteRow, postgres::PgRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgPool, SqlitePool};
-use anyhow::{anyhow};
+use anyhow::{Context, anyhow};
 
 use qxsql::sql::{DbField, DbValue, ExecResult, QueryAndParamsList, Record, QueryResult};
 use qxsql::sql_utils::{self};
@@ -27,9 +27,27 @@ pub async fn sql_exec_transaction(db: DbPool, query: &QueryAndParamsList) -> any
     }
 }
 
-fn fix_sql_query_params_placeholders(query: &str, params: &Record, repl_char: char) -> String {
+/// Returns the query with positional placeholders and the values to bind to them.
+fn sqlite_query_and_values<'a>(query: &str, params: &'a Record) -> (String, Vec<&'a DbValue>) {
     let keys = params.keys().map(|s| s.as_str()).collect::<Vec<_>>();
-    sql_utils::replace_named_with_positional_params(query, &keys, repl_char)
+    (sql_utils::replace_named_with_positional_params(query, &keys, '?'), params.values().collect())
+}
+
+/// Like `sqlite_query_and_values`, but nulls are written to the query as `NULL` literals.
+///
+/// A bound null needs a type, which PostgreSQL rejects when it does not match the column. An untyped one
+/// would not help, the statement is cached with the column type then, and binding i64 to INT4 param fails.
+fn postgres_query_and_values<'a>(query: &str, params: &'a Record) -> (String, Vec<&'a DbValue>) {
+    let mut values = Vec::with_capacity(params.len());
+    let replacements = params.iter().map(|(key, value)| {
+        if matches!(value, DbValue::Null) {
+            return (key.as_str(), "NULL".to_string());
+        }
+        values.push(value);
+        (key.as_str(), format!("${}", values.len()))
+    }).collect::<Vec<_>>();
+    let replacements = replacements.iter().map(|(key, replacement)| (*key, replacement.as_str())).collect::<Vec<_>>();
+    (sql_utils::replace_named_params(query, &replacements), values)
 }
 
 // Helper macro to bind parameters to a query - eliminates duplication in transactions
@@ -52,56 +70,66 @@ macro_rules! bind_db_values {
 }
 
 macro_rules! sql_exec_impl {
-    ($db_pool:expr, $query:expr, $params:expr, $repl_char:expr) => {{
-        let sql = fix_sql_query_params_placeholders($query, $params, $repl_char);
+    ($executor:expr, $query:expr, $params:expr, $query_and_values:ident) => {{
+        let (sql, values) = $query_and_values($query, $params);
         let q = sqlx::query(&sql);
-        let q = bind_db_values!(q, $params.values());
-        q.execute(&$db_pool).await?
+        let q = bind_db_values!(q, values);
+        q.execute($executor).await?
     }};
 }
 
 async fn sql_exec_sqlite(db_pool: Pool<Sqlite>, query: &str, params: &Record) -> anyhow::Result<ExecResult> {
-    let result = sql_exec_impl!(db_pool, query, params, '?');
+    let result = sql_exec_impl!(&db_pool, query, params, sqlite_query_and_values);
     Ok(ExecResult { rows_affected: result.rows_affected() as i64, insert_id: Some(result.last_insert_rowid()) })
 }
 
 async fn sql_exec_postgres(db_pool: Pool<Postgres>, query: &str, params: &Record) -> anyhow::Result<ExecResult> {
-    let result = sql_exec_impl!(db_pool, query, params, '$');
+    let result = sql_exec_impl!(&db_pool, query, params, postgres_query_and_values);
     Ok(ExecResult { rows_affected: result.rows_affected() as i64, insert_id: None })
 }
 
+// Key order differs between records, so the placeholders have to be numbered for each of them.
+macro_rules! sql_exec_transaction_impl {
+    ($db_pool:expr, $query_list:expr, $query_and_values:ident) => {{
+        let QueryAndParamsList(query, params_list) = $query_list;
+        let mut tx = $db_pool.begin().await?;
+        for params in params_list {
+            sql_exec_impl!(&mut *tx, query, params, $query_and_values);
+        }
+        tx.commit().await?;
+        Ok(())
+    }};
+}
+
 async fn sql_exec_transaction_sqlite(db_pool: Pool<Sqlite>, query_list: &QueryAndParamsList) -> anyhow::Result<()> {
-    let sql = &query_list.0;
-    let params = &query_list.1;
-    if params.is_empty() {
-        return Ok(());
-    }
-    let mut tx = db_pool.begin().await?;
-    let sql = fix_sql_query_params_placeholders(sql, &params[0], '$');
-    for param in params {
-        let q = sqlx::query(&sql);
-        let q = bind_db_values!(q, param.values());
-        let _result = q.execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    sql_exec_transaction_impl!(db_pool, query_list, sqlite_query_and_values)
 }
 
 async fn sql_exec_transaction_postgres(db_pool: Pool<Postgres>, query_list: &QueryAndParamsList) -> anyhow::Result<()> {
-    let sql = &query_list.0;
-    let params = &query_list.1;
-    if params.is_empty() {
-        return Ok(());
-    }
-    let mut tx = db_pool.begin().await?;
-    let sql = fix_sql_query_params_placeholders(sql, &params[0], '$');
-    for param in params {
-        let q = sqlx::query(&sql);
-        let q = bind_db_values!(q, param.values());
-        let _result = q.execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    sql_exec_transaction_impl!(db_pool, query_list, postgres_query_and_values)
+}
+
+// The transaction is rolled back when dropped without commit, i.e. on any error.
+macro_rules! sql_batch_impl {
+    ($db_pool:expr, $commands:expr, $select:ident) => {{
+        let mut tx = $db_pool.begin().await?;
+        let mut ids = Vec::with_capacity($commands.len());
+        for (ix, command) in $commands.iter().enumerate() {
+            let (query, params) = command.to_query().with_context(|| format!("Batch command {ix}"))?;
+            let result = $select(&mut *tx, &query, &params).await.with_context(|| format!("Batch command {ix}"))?;
+            ids.push(command.check_result(&result).with_context(|| format!("Batch command {ix}"))?);
+        }
+        tx.commit().await?;
+        Ok(ids)
+    }};
+}
+
+async fn sql_batch_sqlite(db_pool: Pool<Sqlite>, commands: &[RecSqlCommand]) -> anyhow::Result<Vec<RecId>> {
+    sql_batch_impl!(db_pool, commands, sql_select_sqlite)
+}
+
+async fn sql_batch_postgres(db_pool: Pool<Postgres>, commands: &[RecSqlCommand]) -> anyhow::Result<Vec<RecId>> {
+    sql_batch_impl!(db_pool, commands, sql_select_postgres)
 }
 
 fn process_rows<R>(rows: &[R], value_extractor: impl Fn(&R, usize) -> anyhow::Result<DbValue>) -> anyhow::Result<QueryResult>
@@ -125,19 +153,19 @@ where
     Ok(result)
 }
 
-async fn sql_select_sqlite(db_pool: Pool<Sqlite>, query: &str, params: &Record) -> anyhow::Result<QueryResult> {
-    let sql = fix_sql_query_params_placeholders(query, params, '?');
+async fn sql_select_sqlite(executor: impl sqlx::Executor<'_, Database = Sqlite>, query: &str, params: &Record) -> anyhow::Result<QueryResult> {
+    let (sql, values) = sqlite_query_and_values(query, params);
     let q = sqlx::query(&sql);
-    let q = bind_db_values!(q, params.values());
-    let rows = q.fetch_all(&db_pool).await?;
+    let q = bind_db_values!(q, values);
+    let rows = q.fetch_all(executor).await?;
     process_rows(&rows, db_value_from_sqlite_row)
 }
 
-async fn sql_select_postgres(db_pool: Pool<Postgres>, query: &str, params: &Record) -> anyhow::Result<QueryResult> {
-    let sql = fix_sql_query_params_placeholders(query, params, '$');
+async fn sql_select_postgres(executor: impl sqlx::Executor<'_, Database = Postgres>, query: &str, params: &Record) -> anyhow::Result<QueryResult> {
+    let (sql, values) = postgres_query_and_values(query, params);
     let q = sqlx::query(&sql);
-    let q = bind_db_values!(q, params.values());
-    let rows = q.fetch_all(&db_pool).await?;
+    let q = bind_db_values!(q, values);
+    let rows = q.fetch_all(executor).await?;
     process_rows(&rows, db_value_from_postgres_row)
 }
 
@@ -215,8 +243,8 @@ impl qxsql::QxSqlApi for QxSql {
         let empty_params = Record::default();
         let params = params.unwrap_or(&empty_params);
         match db {
-            DbPool::Sqlite(pool) => sql_select_sqlite(pool, query, params).await,
-            DbPool::Postgres(pool) => sql_select_postgres(pool, query, params).await,
+            DbPool::Sqlite(pool) => sql_select_sqlite(&pool, query, params).await,
+            DbPool::Postgres(pool) => sql_select_postgres(&pool, query, params).await,
         }
     }
     async fn exec(&self, query: &str, params: Option<&Record>) -> anyhow::Result<ExecResult> {
@@ -226,6 +254,13 @@ impl qxsql::QxSqlApi for QxSql {
         match db {
             DbPool::Sqlite(pool) => sql_exec_sqlite(pool, query, params).await,
             DbPool::Postgres(pool) => sql_exec_postgres(pool, query, params).await,
+        }
+    }
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], _issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        let db = self.0.read().await.db.clone();
+        match db {
+            DbPool::Sqlite(pool) => sql_batch_sqlite(pool, commands).await,
+            DbPool::Postgres(pool) => sql_batch_postgres(pool, commands).await,
         }
     }
 }
@@ -244,7 +279,7 @@ impl qxsql::QxSqlApiRecChng for QxSql {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qxsql::sql::{record_from_slice, QxSqlApi};
+    use qxsql::{QxSqlApiRecChng, sql::{record_from_slice, QxSqlApi}};
     use sqlx::sqlite::SqlitePoolOptions;
     use tokio::sync::RwLock;
     use chrono::{Datelike, FixedOffset, TimeZone};
@@ -273,6 +308,14 @@ mod tests {
 
         let app_state = SharedAppState::new(RwLock::new(crate::appstate::AppState{db: DbPool::Sqlite(pool), db_access: None, shutdown_tx: None}));
         Ok(QxSql(app_state, None))
+    }
+
+    #[test]
+    fn test_postgres_null_is_literal() {
+        let params = record_from_slice(&[("age", DbValue::Null), ("id", 1.into())]);
+        let (sql, values) = postgres_query_and_values("UPDATE users SET age = :age WHERE id = :id", &params);
+        assert_eq!(sql, "UPDATE users SET age = NULL WHERE id = $1");
+        assert_eq!(values, vec![&DbValue::Int(1)]);
     }
 
     #[tokio::test]
@@ -470,6 +513,72 @@ mod tests {
         let deleted = qxsql.delete_record("users", 999.into(), None).await.unwrap();
 
         assert!(!deleted);
+    }
+
+    fn update_age(id: i64, age: i64) -> RecSqlCommand {
+        RecSqlCommand::Update { table: "users".into(), id: id.into(), record: record_from_slice(&[("age", age.into())]) }
+    }
+
+    async fn ages(qxsql: &QxSql) -> Vec<(i64, i64)> {
+        let result = qxsql.query("SELECT id, age FROM users ORDER BY id", None).await.unwrap();
+        result.rows.iter().map(|row| (row[0].to_int().unwrap(), row[1].to_int().unwrap())).collect()
+    }
+
+    #[tokio::test]
+    async fn test_batch_swap() {
+        let qxsql = setup_test_sqlite_db().await.unwrap();
+        let ids = qxsql.transaction_batch(&[update_age(1, 25), update_age(2, 30)], None).await.unwrap();
+        assert_eq!(ids, vec![1.into(), 2.into()]);
+        assert_eq!(ages(&qxsql).await, vec![(1, 25), (2, 30), (3, 35)]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_mixed_commands() {
+        let qxsql = setup_test_sqlite_db().await.unwrap();
+        let ids = qxsql.transaction_batch_with_recchng(&[
+            RecSqlCommand::Create { table: "users".into(), record: record_from_slice(&[("name", "Eve".into()), ("age", 20.into())]) },
+            update_age(1, 31),
+            RecSqlCommand::Delete { table: "users".into(), id: 2.into() },
+        ], None).await.unwrap();
+        assert_eq!(ids, vec![4.into(), 1.into(), 2.into()]);
+        assert_eq!(ages(&qxsql).await, vec![(1, 31), (3, 35), (4, 20)]);
+        assert!(qxsql.transaction_batch(&[], None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_batch_rolls_back_on_error() {
+        let qxsql = setup_test_sqlite_db().await.unwrap();
+        let original = ages(&qxsql).await;
+        for failing in [
+            update_age(999, 1),
+            RecSqlCommand::Delete { table: "users".into(), id: 999.into() },
+            RecSqlCommand::Update { table: "users".into(), id: 2.into(), record: Record::new() },
+            // violates NOT NULL of name
+            RecSqlCommand::Create { table: "users".into(), record: record_from_slice(&[("age", 1.into())]) },
+            RecSqlCommand::Delete { table: "nonexistent_table".into(), id: 1.into() },
+        ] {
+            let commands = [update_age(1, 99), RecSqlCommand::Delete { table: "users".into(), id: 3.into() }, failing];
+            let err = qxsql.transaction_batch(&commands, None).await.unwrap_err();
+            assert!(err.to_string().contains("Batch command 2"), "{err}");
+            assert_eq!(ages(&qxsql).await, original, "{commands:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transaction_binds_params_by_name() {
+        let qxsql = setup_test_sqlite_db().await.unwrap();
+        let db = qxsql.0.read().await.db.clone();
+        // Key order of each record is random, enough of them have to be inserted to get different ones.
+        let params = (100..150).map(|id| record_from_slice(&[
+            ("id", id.into()),
+            ("name", format!("name{id}").into()),
+            ("email", format!("email{id}").into()),
+            ("age", (id + 1000).into()),
+        ])).collect();
+        let query = QueryAndParamsList("INSERT INTO users (id, name, email, age) VALUES (:id, :name, :email, :age)".into(), params);
+        sql_exec_transaction(db, &query).await.unwrap();
+        let result = qxsql.query("SELECT COUNT(*) FROM users WHERE id >= 100 AND name = 'name' || id AND email = 'email' || id AND age = id + 1000", None).await.unwrap();
+        assert_eq!(result.rows[0][0], DbValue::Int(50));
     }
 
     #[tokio::test]

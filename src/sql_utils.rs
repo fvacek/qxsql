@@ -20,6 +20,14 @@
 /// assert_eq!(result, "SELECT * FROM users WHERE name = ?1 AND age > ?2");
 /// ```
 pub fn replace_named_with_positional_params(sql: &str, keys: &[&str], repl_char: char) -> String {
+    let replacements = (1..=keys.len()).map(|n| format!("{repl_char}{n}")).collect::<Vec<_>>();
+    let params = keys.iter().copied().zip(replacements.iter().map(String::as_str)).collect::<Vec<_>>();
+    replace_named_params(sql, &params)
+}
+
+/// Replaces named parameters (:key) in an SQL query, `params` are pairs of the key and its replacement.
+/// Ignores occurrences of :key that are inside single quotes.
+pub fn replace_named_params(sql: &str, params: &[(&str, &str)]) -> String {
     let mut result = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut in_single_quotes = false;
@@ -42,7 +50,7 @@ pub fn replace_named_with_positional_params(sql: &str, keys: &[&str], repl_char:
                 let mut matched_length = 0;
 
                 // Find the longest matching key to handle cases where one key is a prefix of another
-                for (index, &key) in keys.iter().enumerate() {
+                for &(key, replacement) in params {
                     if remaining.starts_with(key) {
                         // Check that the key is followed by a non-alphanumeric character or end of string
                         let next_char_pos = key.len();
@@ -52,15 +60,14 @@ pub fn replace_named_with_positional_params(sql: &str, keys: &[&str], repl_char:
                         };
 
                         if is_word_boundary && key.len() > matched_length {
-                            matched_key = Some((index + 1, key)); // 1-based index
+                            matched_key = Some((key, replacement));
                             matched_length = key.len();
                         }
                     }
                 }
 
-                if let Some((param_number, key)) = matched_key {
-                    // Replace :key with ?n
-                    result.push_str(&format!("{repl_char}{}", param_number));
+                if let Some((key, replacement)) = matched_key {
+                    result.push_str(replacement);
                     // Skip the key characters
                     for _ in 0..key.len() {
                         chars.next();

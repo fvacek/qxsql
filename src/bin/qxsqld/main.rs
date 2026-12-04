@@ -1,6 +1,6 @@
 
 use qxsql::{
-    QueryAndParams, QueryAndParamsList, QxSqlApiRecChng, RecDeleteParam, RecInsertParam, RecReadParam, RecUpdateParam, sql::{CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, LIST_PARAMS, LIST_RESULT, QUERY_PARAMS, QUERY_RESULT, QxSqlApi, READ_PARAMS, READ_RESULT, RecListParam, TRANSACTION_PARAMS, TRANSACTION_RESULT, UPDATE_PARAMS, UPDATE_RESULT}, string_list_to_ref_vec
+    QueryAndParams, QueryAndParamsList, QxSqlApiRecChng, TransactionBatchParam, RecSqlCommand, RecDeleteParam, RecInsertParam, RecReadParam, RecUpdateParam, sql::{TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, LIST_PARAMS, LIST_RESULT, QUERY_PARAMS, QUERY_RESULT, QxSqlApi, READ_PARAMS, READ_RESULT, RecListParam, TRANSACTION_PARAMS, TRANSACTION_RESULT, UPDATE_PARAMS, UPDATE_RESULT}, string_list_to_ref_vec
 };
 use sql_impl::{QxSql, DbPool, sql_exec_transaction};
 use shvclient::appnodes::{DotDeviceNode};
@@ -200,7 +200,7 @@ shvclient::impl_static_node! {
             let mut resp = request.prepare_response().unwrap_or_default();
             let app_state = self.app_state.clone();
             tokio::task::spawn(async move {
-                let qxsql = QxSql::new(app_state, client_cmd_tx);
+                let qxsql = QxSql::new(app_state, client_cmd_tx.clone());
                 let result = qxsql.update_record_with_recchng(&param.table, param.id, &param.record, param.issuer).await;
                 match result {
                     Ok(result) => {
@@ -210,6 +210,7 @@ shvclient::impl_static_node! {
                         resp.set_error(RpcError::new(RpcErrorCode::MethodCallException, format!("Update record error: {}", e)));
                     }
                 };
+                client_cmd_tx.send_message(resp).unwrap_or_else(|err| log::error!("sql_update: Cannot send response ({err})"));
             });
             None
         }
@@ -220,7 +221,7 @@ shvclient::impl_static_node! {
             let mut resp = request.prepare_response().unwrap_or_default();
             let app_state = self.app_state.clone();
             tokio::task::spawn(async move {
-                let qxsql = QxSql::new(app_state, client_cmd_tx);
+                let qxsql = QxSql::new(app_state, client_cmd_tx.clone());
                 let result = qxsql.delete_record_with_recchng(&param.table, param.id, param.issuer).await;
                 match result {
                     Ok(result) => {
@@ -232,6 +233,32 @@ shvclient::impl_static_node! {
                         None
                     }
                 };
+                client_cmd_tx.send_message(resp).unwrap_or_else(|err| log::error!("sql_delete: Cannot send response ({err})"));
+            });
+            None
+        }
+        "transactionBatch" [None, Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT] (param: TransactionBatchParam) => {
+            for command in &param.commands {
+                let op = match command {
+                    RecSqlCommand::Create { .. } => AccessOp::Create,
+                    RecSqlCommand::Update { .. } => AccessOp::Update,
+                    RecSqlCommand::Delete { .. } => AccessOp::Delete,
+                };
+                if let Err(auth_error) = check_db_access(&request, AccessLevel::Write, self.app_state.clone(), command.table(), op).await {
+                    return Some(Err(auth_error));
+                }
+            }
+            let mut resp = request.prepare_response().unwrap_or_default();
+            let app_state = self.app_state.clone();
+            tokio::task::spawn(async move {
+                let qxsql = QxSql::new(app_state, client_cmd_tx.clone());
+                let result = qxsql.transaction_batch_with_recchng(&param.commands, param.issuer).await;
+                match result {
+                    Ok(ids) => resp.set_result(to_rpcvalue(&ids).expect("serde should work")),
+                    // alternate format prints the failed command including the cause
+                    Err(e) => resp.set_error(RpcError::new(RpcErrorCode::MethodCallException, format!("Batch error: {e:#}"))),
+                };
+                client_cmd_tx.send_message(resp).unwrap_or_else(|err| log::error!("sql_transaction_batch: Cannot send response ({err})"));
             });
             None
         }

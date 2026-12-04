@@ -14,7 +14,7 @@ pub use sql::FromDbValue;
 pub use logger::setup_flexi_logger;
 pub use sql::QxSqlApi;
 pub use sql::{
-    DbValue, QueryAndParams, QueryAndParamsList, RecChng, RecDeleteParam, RecId,
+    DbValue, QueryAndParams, QueryAndParamsList, TransactionBatchParam, RecChng, RecSqlCommand, RecDeleteParam, RecId,
     RecInsertParam, RecOp, RecReadParam, RecUpdateParam, SqlOperation,
     Record,
     RecListParam,

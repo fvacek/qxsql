@@ -24,6 +24,8 @@ pub const UPDATE_PARAMS: &str = "{s:table,i|s:id,{s|i|b|t|n}:record}";
 pub const UPDATE_RESULT: &str = "b";
 pub const DELETE_PARAMS: &str = "{s:table,i|s:id}";
 pub const DELETE_RESULT: &str = "b";
+pub const TRANSACTION_BATCH_PARAMS: &str = "{[{{s:table,{s|i|b|t|n}:record}|n:Create,{s:table,i|s:id,{s|i|b|t|n}:record}|n:Update,{s:table,i|s:id}|n:Delete}]:commands,s|n:issuer}";
+pub const TRANSACTION_BATCH_RESULT: &str = "[i|s]";
 
 #[async_trait]
 pub trait QxSqlApi: Send + Sync {
@@ -50,27 +52,9 @@ pub trait QxSqlApi: Send + Sync {
     /// the call to a remote `sql` node, which emits `recchng` with it. The default ones execute SQL and ignore it,
     /// see `QxSqlApiRecChng` for the variants emitting `recchng`.
     async fn create_record(&self, table: &str, record: &Record, _issuer: Option<String>) -> anyhow::Result<RecId> {
-        let keys = record
-            .keys()
-            .map(|k| k.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let vals = record
-            .keys()
-            .map(|k| format!(":{k}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!("INSERT INTO {table} ({keys}) VALUES ({vals}) RETURNING id");
+        let query = insert_query(table, record);
         let result = self.query(&query, Some(record)).await?;
-        if result.rows.is_empty() || result.rows[0].is_empty() {
-            Err(anyhow!("Insert should return an ID"))
-        } else {
-            match &result.rows[0][0] {
-                DbValue::Int(id) => Ok(RecId::Int(*id)),
-                DbValue::String(id) => Ok(RecId::String(id.clone())),
-                other => Err(anyhow!("Insert should return an integer or string ID, got {other:?}")),
-            }
-        }
+        returned_id(&result)?.ok_or_else(|| anyhow!("Insert should return an ID"))
     }
     async fn read_record(
         &self,
@@ -84,32 +68,72 @@ pub trait QxSqlApi: Send + Sync {
         Ok(records.into_iter().next())
     }
     async fn update_record(&self, table: &str, id: RecId, record: &Record, _issuer: Option<String>) -> anyhow::Result<bool> {
-        let id: DbValue = id.into();
-        if let Some(record_id) = record.get("id") && *record_id != id {
-            return Err(anyhow!("Record ID cannot be updated"));
-        }
-        let key_vals = record
-            .keys()
-            .filter(|k| *k != "id")
-            .map(|k| format!("{k} = :{k}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if key_vals.is_empty() {
-            return Err(anyhow!("Nothing to update"));
-        }
-        let query = format!("UPDATE {table} SET {key_vals} WHERE id = :id");
-        let mut params = record.clone();
-        params.insert("id".to_string(), id);
+        let (query, params) = update_query(table, id, record)?;
         self.exec(&query, Some(&params))
             .await
             .map(|exec_result| exec_result.rows_affected == 1)
     }
     async fn delete_record(&self, table: &str, id: RecId, _issuer: Option<String>) -> anyhow::Result<bool> {
-        let query = format!("DELETE FROM {table} WHERE id = :id");
-        let params = record_from_slice(&[("id", id.into())]);
+        let (query, params) = delete_query(table, id);
         self.exec(&query, Some(&params))
             .await
             .map(|exec_result| exec_result.rows_affected == 1)
+    }
+    /// Executes all the commands in order in a single transaction, returns the record ID for each of them.
+    ///
+    /// Nothing is changed when any command fails, `Update` or `Delete` of a record which does not exist is a failure too.
+    ///
+    /// There is no default implementation, since `query` and `exec` calls need not share a DB connection.
+    /// Implementations executing SQL should run [`RecSqlCommand::to_query`] of each command in the transaction
+    /// and check its result by [`RecSqlCommand::check_result`] before the commit.
+    /// The `issuer` has the same meaning as in `create_record`.
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>>;
+}
+
+fn insert_query(table: &str, record: &Record) -> String {
+    let keys = record
+        .keys()
+        .map(|k| k.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vals = record
+        .keys()
+        .map(|k| format!(":{k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {table} ({keys}) VALUES ({vals}) RETURNING id")
+}
+
+fn update_query(table: &str, id: RecId, record: &Record) -> anyhow::Result<(String, Record)> {
+    let id: DbValue = id.into();
+    if let Some(record_id) = record.get("id") && *record_id != id {
+        return Err(anyhow!("Record ID cannot be updated"));
+    }
+    let key_vals = record
+        .keys()
+        .filter(|k| *k != "id")
+        .map(|k| format!("{k} = :{k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if key_vals.is_empty() {
+        return Err(anyhow!("Nothing to update"));
+    }
+    let mut params = record.clone();
+    params.insert("id".to_string(), id);
+    Ok((format!("UPDATE {table} SET {key_vals} WHERE id = :id"), params))
+}
+
+fn delete_query(table: &str, id: RecId) -> (String, Record) {
+    (format!("DELETE FROM {table} WHERE id = :id"), record_from_slice(&[("id", id.into())]))
+}
+
+/// ID returned by a `RETURNING id` statement, `None` if no row was affected.
+fn returned_id(result: &QueryResult) -> anyhow::Result<Option<RecId>> {
+    match result.value(0, 0) {
+        None => Ok(None),
+        Some(DbValue::Int(id)) => Ok(Some(RecId::Int(*id))),
+        Some(DbValue::String(id)) => Ok(Some(RecId::String(id.clone()))),
+        Some(other) => Err(anyhow!("Statement should return an integer or string ID, got {other:?}")),
     }
 }
 
@@ -521,6 +545,60 @@ impl TryFrom<&RpcValue> for RecDeleteParam {
     }
 }
 
+/// Single command of [`QxSqlApi::transaction_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum RecSqlCommand {
+    Create { table: String, record: Record },
+    Update { table: String, id: RecId, record: Record },
+    Delete { table: String, id: RecId },
+}
+impl RecSqlCommand {
+    pub fn table(&self) -> &str {
+        match self {
+            RecSqlCommand::Create { table, .. } | RecSqlCommand::Update { table, .. } | RecSqlCommand::Delete { table, .. } => table,
+        }
+    }
+    /// SQL statement with its named params, it returns `id` of the affected record.
+    pub fn to_query(&self) -> anyhow::Result<(String, Record)> {
+        match self {
+            RecSqlCommand::Create { table, record } => Ok((insert_query(table, record), record.clone())),
+            RecSqlCommand::Update { table, id, record } => {
+                let (query, params) = update_query(table, id.clone(), record)?;
+                Ok((format!("{query} RETURNING id"), params))
+            }
+            RecSqlCommand::Delete { table, id } => {
+                let (query, params) = delete_query(table, id.clone());
+                Ok((format!("{query} RETURNING id"), params))
+            }
+        }
+    }
+    /// Returns ID of the affected record from the result of [`RecSqlCommand::to_query`] statement.
+    /// Error means that the transaction must be rolled back.
+    pub fn check_result(&self, result: &QueryResult) -> anyhow::Result<RecId> {
+        if result.row_count() > 1 {
+            return Err(anyhow!("More than one record affected in {}", self.table()));
+        }
+        returned_id(result)?.ok_or_else(|| match self {
+            RecSqlCommand::Create { .. } => anyhow!("Insert should return an ID"),
+            RecSqlCommand::Update { table, id, .. } | RecSqlCommand::Delete { table, id } => anyhow!("Record {id} does not exist in {table}"),
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TransactionBatchParam {
+    pub commands: Vec<RecSqlCommand>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+}
+impl TryFrom<&RpcValue> for TransactionBatchParam {
+    type Error = String;
+
+    fn try_from(value: &RpcValue) -> Result<Self, Self::Error> {
+        from_rpcvalue(value).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct DbField {
     pub name: String,
@@ -638,4 +716,27 @@ pub struct RecChng {
     pub record: Option<Record>,
     pub op: RecOp,
     pub issuer: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_param_from_rpcvalue() {
+        let cpon = r#"{"commands":[
+            {"Create":{"table":"runs","record":{"siid":5}}},
+            {"Update":{"table":"runs","id":1,"record":{"starttimems":null}}},
+            {"Delete":{"table":"config","id":"key"}}
+        ]}"#;
+        let param = TransactionBatchParam::try_from(&RpcValue::from_cpon(cpon).unwrap()).unwrap();
+        assert_eq!(param.issuer, None);
+        assert_eq!(param.commands, vec![
+            RecSqlCommand::Create { table: "runs".into(), record: record_from_slice(&[("siid", 5.into())]) },
+            RecSqlCommand::Update { table: "runs".into(), id: 1.into(), record: record_from_slice(&[("starttimems", DbValue::Null)]) },
+            RecSqlCommand::Delete { table: "config".into(), id: "key".into() },
+        ]);
+        let value = shvproto::to_rpcvalue(&param).unwrap();
+        assert_eq!(TransactionBatchParam::try_from(&value).unwrap().commands, param.commands);
+    }
 }
